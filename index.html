@@ -43,6 +43,7 @@ nav.tabs{display:flex;height:var(--tabs);padding:0 8px;gap:4px}
 nav.tabs button{flex:1;border:0;background:transparent;border-bottom:2.5px solid transparent;font-weight:500;color:var(--muted);cursor:pointer;padding:0 8px}
 nav.tabs button[aria-selected="true"]{color:var(--text);border-bottom-color:var(--text)}
 nav.tabs button:disabled{opacity:.4;cursor:not-allowed}
+#tCrop{pointer-events:none;cursor:default}
 nav.tabs .num{display:inline-block;min-width:20px;height:20px;line-height:20px;border-radius:10px;background:var(--sunken);font-size:12px;margin-right:6px;text-align:center}
 
 .btn{appearance:none;border:1px solid var(--rule);background:var(--surface);border-radius:8px;padding:9px 14px;cursor:pointer;font-weight:500;white-space:nowrap;min-height:40px}
@@ -54,7 +55,7 @@ nav.tabs .num{display:inline-block;min-width:20px;height:20px;line-height:20px;b
 
 .tab{display:grid;grid-template-columns:1fr}
 .tab[hidden]{display:none}
-.stage{position:relative;background:var(--sunken);height:min(62dvh,640px);min-height:300px}
+.stage{position:relative;background:var(--sunken);height:min(62dvh,640px);min-height:200px}
 .stage canvas.view{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 #zoomReset{position:absolute;right:10px;bottom:10px;box-shadow:0 1px 6px rgba(0,0,0,.25)}
 #loupe{position:absolute;width:124px;height:124px;border-radius:50%;border:2px solid var(--surface);box-shadow:0 2px 10px rgba(0,0,0,.35);pointer-events:none;display:none;top:10px;left:10px}
@@ -100,7 +101,7 @@ ol.report li{margin:2px 0}
 .mode{font-size:14px;margin-top:10px}
 .stat{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
 
-.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:18px}
+.empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:18px;cursor:pointer}
 .drop{max-width:440px;border:1.5px dashed var(--muted);border-radius:12px;padding:22px 22px 18px;background:var(--surface)}
 .drop.over{border-color:var(--v)}
 .drop h3{margin:0 0 6px;font-size:18px;font-weight:600;letter-spacing:-0.01em}
@@ -129,7 +130,7 @@ ol.report li{margin:2px 0}
   </header>
   <nav class="tabs" role="tablist">
     <button role="tab" id="tEdit" aria-selected="true" aria-controls="tabEdit"><span class="num">1</span>보정</button>
-    <button role="tab" id="tCrop" aria-selected="false" aria-controls="tabCrop" disabled><span class="num">2</span>크롭 및 결과</button>
+    <button role="tab" id="tCrop" aria-selected="false" aria-controls="tabCrop" tabindex="-1"><span class="num">2</span>크롭 및 결과</button>
   </nav>
 </div>
 
@@ -150,11 +151,11 @@ ol.report li{margin:2px 0}
   </div>
   <div class="panel">
     <div class="blk">
+      <button class="btn primary block" id="goBtn" disabled>보정하기</button>
+    </div>
+    <div class="blk">
       <h2>가이드 <span class="sub" id="cnt">수직 0/2, 수평 0/2</span></h2>
-      <p class="note" style="margin-top:0">선을 그리면 각도로 수직/수평을 자동 판별합니다. 두 손가락으로 확대/이동할 수 있고, 끝점은 손가락보다 천천히 움직여 정밀하게 맞출 수 있습니다. 수직 2개로 세로 키스톤을, 수직 2개와 수평 2개로 전체 원근을 맞춥니다. 잘못 판별된 선은 목록에서 전환하세요.</p>
-      <ul class="lines" id="lineList"></ul>
-      <div class="mode" id="modeTxt"></div>
-      <div class="row gap"><button class="btn small" id="clearBtn" disabled>모두 지우기</button></div>
+      <p class="note" style="margin-top:0">수직/수평이어야 할 선을 따라 그리세요. 두 손가락으로 확대하고, 선 가운데 × 를 누르면 삭제됩니다.</p>
     </div>
     <div class="blk">
       <details id="infoBox"><summary>파일 분석</summary><div id="info"><p class="note">아직 열린 사진이 없습니다.</p></div></details>
@@ -172,7 +173,6 @@ ol.report li{margin:2px 0}
         <button class="btn small" id="autoBtn">자동 맞춤</button>
       </div>
       <p class="note" id="cropNote">모서리를 끌어 크기를, 안쪽을 끌어 위치를 바꿉니다.</p>
-      <div class="mode" id="modeTxt2"></div>
     </div>
     <div class="blk">
       <button class="btn primary block" id="exportBtn" disabled>보정 적용</button>
@@ -1087,6 +1087,8 @@ if (window.claude && typeof window.claude.use === 'function') window.claude.use(
 const fileIn = $('file');
 $('openBtn').onclick = () => fileIn.click();
 $('openBtn2').onclick = () => fileIn.click();
+// tapping anywhere on the empty stage opens the picker
+$('empty').onclick = (e) => { if (e.target.id !== 'openBtn2') fileIn.click(); };
 fileIn.onchange = () => { if (fileIn.files[0]) load(fileIn.files[0]); fileIn.value = ''; };
 const drop = $('drop');
 ['dragenter','dragover'].forEach(t => document.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); }));
@@ -1143,7 +1145,7 @@ async function load(file) {
   st.p3 = !!(info.icc && /P3/i.test(info.icc));
   st.prevCanvas = toCanvas(st.prev.buf, pw, ph, 3);
   $('empty').style.display = 'none';
-  $('tCrop').disabled = false; $('exportBtn').disabled = false;
+  $('goBtn').disabled = false; $('exportBtn').disabled = false;
   $('toast').style.display = 'none';
   update();
 }
@@ -1204,8 +1206,16 @@ function setTab(t) {
   window.scrollTo({ top: 0 });
 }
 $('tEdit').onclick = () => setTab('edit');
-$('tCrop').onclick = () => { if (st.P) setTab('crop'); };
+$('goBtn').onclick = () => { if (st.P) setTab('crop'); };
 
+// on phones, size the stage to the photo's aspect ratio so there is no large empty band
+function fitStage(cv, ar, pad) {
+  const stage = cv.parentElement;
+  if (!ar || matchMedia('(min-width:900px)').matches) { if (stage.style.height) stage.style.height = ''; return; }
+  const w = stage.clientWidth, maxH = Math.round(window.innerHeight * 0.72);
+  const hgt = Math.max(200, Math.min(maxH, Math.round(w / ar + 2 * pad))) + 'px';
+  if (stage.style.height !== hgt) stage.style.height = hgt;
+}
 function fitCanvas(cv) {
   const r = cv.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(r.width*dpr)), h = Math.max(1, Math.round(r.height*dpr));
@@ -1221,6 +1231,7 @@ let vt = { s:1, ox:0, oy:0 };
 const toView = (X, Y) => [X*vt.s + vt.ox, Y*vt.s + vt.oy];
 const toImg = (x, y) => [(x - vt.ox)/vt.s, (y - vt.oy)/vt.s];
 function drawSrc() {
+  fitStage(srcView, st.prev ? st.prev.w / st.prev.h : 0, 12);
   const c = ctx2d(srcView), { w, h, dpr } = fitCanvas(srcView);
   c.setTransform(dpr,0,0,dpr,0,0); c.clearRect(0,0,w,h);
   if (!st.prev) return;
@@ -1241,33 +1252,19 @@ function drawSrc() {
     c.strokeStyle = 'rgba(0,0,0,.45)'; c.lineWidth = sel ? 5 : 4; c.beginPath(); c.moveTo(x1,y1); c.lineTo(x2,y2); c.stroke();
     c.strokeStyle = color; c.lineWidth = sel ? 3 : 2; c.beginPath(); c.moveTo(x1,y1); c.lineTo(x2,y2); c.stroke();
     for (const [x,y] of [[x1,y1],[x2,y2]]) { c.beginPath(); c.arc(x,y,sel?7:5.5,0,Math.PI*2); c.fillStyle = col.surface; c.fill(); c.lineWidth = 2; c.strokeStyle = color; c.stroke(); }
+    // delete button at the middle of the line (hidden while that line is being dragged)
+    if (!(typeof drag !== 'undefined' && drag && drag.i === i)) {
+      const mx = (x1+x2)/2, my = (y1+y2)/2;
+      c.beginPath(); c.arc(mx, my, 11, 0, Math.PI*2); c.fillStyle = 'rgba(28,28,28,.82)'; c.fill();
+      c.lineWidth = 1.5; c.strokeStyle = '#fff'; c.stroke();
+      c.beginPath(); c.moveTo(mx-4, my-4); c.lineTo(mx+4, my+4); c.moveTo(mx+4, my-4); c.lineTo(mx-4, my+4); c.lineWidth = 2; c.stroke();
+    }
   });
 }
 function renderLines() {
-  const ul = $('lineList'), col = COLORS();
-  ul.innerHTML = '';
-  st.lines.forEach((L, i) => {
-    const v = lt(L) === 'v';
-    const ang = Math.atan2(L[3]-L[1], L[2]-L[0]) * 180/Math.PI;
-    const dev = v ? 90 - Math.abs(ang) : (Math.abs(ang) > 90 ? 180 - Math.abs(ang) : Math.abs(ang));
-    const li = document.createElement('li'); if (i === st.sel) li.className = 'sel';
-    li.innerHTML = `<span class="sw" style="background:${v?col.v:col.h}"></span><span class="grow">${v?'수직':'수평'} ${i+1}, 기울기 ${Math.abs(dev).toFixed(1)}°</span>`
-      + `<button class="btn small" data-act="flip">${v?'수평으로':'수직으로'}</button><button class="btn small" data-act="del" aria-label="가이드 ${i+1} 삭제">삭제</button>`;
-    li.onclick = (e) => {
-      const act = e.target.dataset && e.target.dataset.act;
-      if (act === 'del') { st.lines.splice(i,1); st.sel = -1; }
-      else if (act === 'flip') { const nt = v ? 'h' : 'v'; if (count(nt) >= 2) { flash((nt==='v'?'수직':'수평') + ' 가이드는 이미 2개입니다.'); return; } L.t = nt; st.sel = i; }
-      else st.sel = i;
-      update();
-    };
-    ul.appendChild(li);
-  });
   $('cnt').textContent = '수직 ' + count('v') + '/2, 수평 ' + count('h') + '/2';
-  $('clearBtn').disabled = !st.lines.length;
-  if (st.P) { const { mode } = Core.uprightMatrix(st.lines, st.P.w, st.P.h, st.aspect); $('modeTxt').textContent = st.lines.length ? '현재 보정: ' + mode : ''; }
 }
 function update() { renderLines(); drawSrc(); st.out = null; }
-$('clearBtn').onclick = () => { st.lines = []; st.sel = -1; update(); };
 
 const FINE = 0.35; // endpoint speed on touch
 /* ---------- zoom (two-finger pinch / wheel) ---------- */
@@ -1340,6 +1337,11 @@ srcView.addEventListener('pointerdown', (e) => {
   if (ptrs.size === 2) { cancelDrag(); startPinch(); renderLines(); drawSrc(); return; }
   if (ptrs.size > 2 || pinch) return;
   const touch = e.pointerType === 'touch', R = touch ? 24 : 11;
+  const DR = touch ? 20 : 12;
+  for (let i = 0; i < st.lines.length; i++) {
+    const L = st.lines[i], [ax, ay] = toView(L[0], L[1]), [bx, by] = toView(L[2], L[3]);
+    if (Math.hypot((ax+bx)/2 - x, (ay+by)/2 - y) < DR) { st.lines.splice(i, 1); st.sel = -1; update(); return; }
+  }
   let hit = null, bestD = R;
   st.lines.forEach((L, i) => { for (const k of [0,1]) { const [vx,vy] = toView(L[k*2], L[k*2+1]); const d = Math.hypot(vx-x, vy-y); if (d < bestD) { bestD = d; hit = { i, k }; } } });
   if (hit) {
@@ -1433,7 +1435,7 @@ async function enterCrop() {
     const my = ++baseToken;
     const { M, mode } = Core.uprightMatrix(st.lines, st.P.w, st.P.h, st.aspect);
     const base = Core.frameBase(M, st.P.w, st.P.h);
-    if (!base) { st.base = null; drawCrop(); $('modeTxt2').textContent = '현재 가이드로는 보정할 수 없습니다. 보정 탭에서 가이드를 고쳐 주세요.'; $('exportBtn').disabled = true; return; }
+    if (!base) { st.base = null; drawCrop(); $('exportBtn').disabled = true; flash('현재 가이드로는 보정할 수 없습니다. 보정 탭에서 가이드를 고쳐 주세요.'); return; }
     const ps = st.prev.s, q = Math.min(ps, 1600 / Math.max(base.bw, base.bh));
     const Fp = Core.mul(Core.S(q, q), Core.mul(base.F, Core.S(1/ps, 1/ps)));
     const pw = Math.max(1, Math.round(base.bw*q)), ph = Math.max(1, Math.round(base.bh*q));
@@ -1442,12 +1444,12 @@ async function enterCrop() {
     st.base = { ...base, mode }; st.baseKey = k;
     st.basePrev = { canvas: toCanvas(buf, pw, ph, 3), q };
     st.crop = autoRect(); st.out = null; $('report').innerHTML = ''; setStep('');
-    $('modeTxt2').textContent = st.lines.length ? '적용된 보정: ' + mode : '가이드가 없어 크롭만 적용합니다.';
     $('exportBtn').disabled = false;
   }
   drawCrop();
 }
 function drawCrop() {
+  fitStage(cropView, st.base ? st.base.bw / st.base.bh : 0, 22);
   const c = ctx2d(cropView), { w, h, dpr } = fitCanvas(cropView);
   c.setTransform(dpr,0,0,dpr,0,0); c.clearRect(0,0,w,h);
   const b = st.base; if (!b || !st.basePrev || !st.crop) return;
@@ -1620,7 +1622,8 @@ async function runExport() {
 }
 function renderReport(v, log, warn, fr) {
   const i = st.info, chk = [];
-  const ok = (b, t) => chk.push(`<div><span class="tag ${b?'ok':'err'}">${b?'통과':'실패'}</span>${t}</div>`);
+  let nFail = 0;
+  const ok = (b, t) => { if (!b) nFail++; chk.push(`<div><span class="tag ${b?'ok':'err'}">${b?'통과':'실패'}</span>${t}</div>`); };
   ok(v.sof.width === fr.width && v.sof.height === fr.height, '크기 ' + v.sof.width + ' x ' + v.sof.height);
   ok(v.orientation === 1, 'Orientation 1 (픽셀에 회전 반영)');
   if (i.exif) ok(!!v.exif && v.exif.hasGPS === i.exif.hasGPS && v.exif.makerApple === i.exif.makerApple && v.exif.tags.Model === i.exif.tags.Model, 'EXIF 와 MakerNote, GPS 보존');
@@ -1632,7 +1635,7 @@ function renderReport(v, log, warn, fr) {
   const canPhotos = !dlCap && !!navigator.share && !!navigator.canShare && (() => { try { return navigator.canShare({ files: [new File([new Uint8Array(4)], 'x.jpg', { type: 'image/jpeg' })] }); } catch (_) { return false; } })();
   $('report').innerHTML = `<div class="row"><button class="btn primary block" id="saveBtn">${canPhotos ? '사진 앱에 저장' : '파일 저장'}</button></div>`
     + `<p class="note" id="saveMsg">${canPhotos ? '공유 시트가 열리면 이미지 저장을 고르세요. 파일에 저장을 고르면 파일 앱으로 갑니다.' : ''}</p>`
-    + `<div class="check">${chk.join('')}</div>`
+    + `<details class="check"${nFail ? ' open' : ''}><summary${nFail ? ' style="color:var(--err)"' : ''}>${nFail ? '검증 실패 ' + nFail + '건' : '검증 ' + chk.length + '개 항목 통과'}</summary>${chk.join('')}</details>`
     + warn.map(w => `<p class="note warn">${esc(w)}</p>`).join('')
     + `<p class="note">결과 ${fmtB(st.out.length)}, 원본 ${fmtB(st.u8.length)}</p>`
     + `<details style="margin-top:8px"><summary>처리 내역</summary><ol class="report">${log.map(l => `<li>${esc(l)}</li>`).join('')}</ol></details>`;
