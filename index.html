@@ -1767,7 +1767,11 @@ drawSrc();
 import { FilesetResolver, FaceLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 const $ = (id) => document.getElementById(id);
 const OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109];
-const STABLE = [...OVAL, 1, 4, 5, 6, 168, 197, 195, 33, 133, 362, 263];
+// inner face (brows, eyes, nose, mouth): replaced region; jaw, cheeks edge, ears and hair stay from the base photo
+const INNER = [70,63,105,66,107,336,296,334,293,300, 33,133,362,263, 145,374, 117,118,119,346,347,348, 1,2,98,327,129,358, 61,291,0,17,39,269,181,405, 205,425,50,280, 18,200];
+// points that do not move with expression: eye corners, nose bridge and base, upper cheeks
+const STABLE = [33,133,362,263, 168,6,197,195,5,4,1, 98,327, 117,346, 116,345];
+const POSE_LIMIT = 10; // degrees of head rotation difference that still blends well
 const ANA = 1600;
 const st = { photos: [], base: 0, persons: [], sel: -1, preview: null, out: null, p3: false, hold: false };
 let toastT = 0;
@@ -1781,7 +1785,7 @@ let landmarker = null;
 let modelP = null;
 const ensureModel = () => modelP || (modelP = (async () => {
   const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
-  const opts = (delegate) => ({ baseOptions: { modelAssetPath: './face_landmarker.task', delegate }, runningMode: 'IMAGE', numFaces: 12, outputFaceBlendshapes: true,
+  const opts = (delegate) => ({ baseOptions: { modelAssetPath: './face_landmarker.task', delegate }, runningMode: 'IMAGE', numFaces: 12, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
     minFaceDetectionConfidence: 0.4, minFacePresenceConfidence: 0.4 });
   try { landmarker = await FaceLandmarker.createFromOptions(fs, opts('GPU')); }
   catch (_) { landmarker = await FaceLandmarker.createFromOptions(fs, opts('CPU')); }
@@ -1847,60 +1851,128 @@ function toCanvas(buf, w, h) {
 async function loadAll(files) {
   if (files.length < 2) { flash('2장 이상 골라 주세요.'); return; }
   if (files.length > 10) { flash('최대 10장까지 사용합니다. 앞의 10장만 불러옵니다.'); files = files.slice(0, 10); }
-  Object.assign(st, { photos: [], persons: [], sel: -1, preview: null, out: null });
+  Object.assign(st, { photos: [], persons: [], people: [], sel: -1, preview: null, out: null });
+  ['bf-autoBtn','bf-resetBtn','bf-saveBtn'].forEach(id => $(id).disabled = true); $('bf-holdBtn').style.display = 'none';
   $('bf-report').innerHTML = ''; $('bf-empty').style.display = 'none';
   $('bf-fname').textContent = files.length + '장';
   try { setStep('얼굴 인식 모델 준비 중', 0.02); await ensureModel(); }
   catch (e) { setStep('얼굴 인식 모델을 불러오지 못했습니다.'); return; }
-  for (let i = 0; i < files.length; i++) {
-    setStep('사진 분석 중 (' + (i + 1) + '/' + files.length + ')', i / files.length);
+  const N = files.length;
+  for (let i = 0; i < N; i++) {
+    const base = i / N, span = 1 / N;
+    setStep('사진 불러오는 중 (' + (i + 1) + '/' + N + ')', base);
     const f = files[i], u8 = new Uint8Array(await f.arrayBuffer());
     let info;
     try { info = Core.analyze(u8); } catch (e) { flash(f.name + ': ' + e.message); continue; }
     if (info.format !== 'jpeg') { flash(f.name + ': HEIC 는 아직 지원하지 않습니다.'); continue; }
-    const ana = await decodeOriented(Core.strippedForDecode(u8, info.primaryLength), info.orientation, ANA);
-    const canvas = toCanvas(ana.buf, ana.w, ana.h);
-    const res = landmarker.detect(canvas);
-    const faces = (res.faceLandmarks || []).map((lm, k) => face(lm, res.faceBlendshapes && res.faceBlendshapes[k]));
-    st.photos.push({ name: f.name, u8, info, ana, canvas, faces });
-    if (i === 0) st.p3 = !!(info.icc && /P3/i.test(info.icc));
+    // full resolution is used only while finding faces, then released
+    let full = await decodeOriented(Core.strippedForDecode(u8, info.primaryLength), info.orientation, 0, info.sof.width, info.sof.height);
+    const k = Math.min(1, ANA / Math.max(full.w, full.h));
+    const aw = Math.max(1, Math.round(full.w * k)), ah = Math.max(1, Math.round(full.h * k));
+    const ana = { buf: k < 1 ? Core.downscale(full.buf, full.w, full.h, 3, aw, ah) : full.buf.slice(), w: aw, h: ah };
+    if (!st.people.length) {
+      st.people = await discover(full, (p) => setStep('얼굴 찾는 중 (사진 ' + (i + 1) + ')', base + span * 0.6 * p));
+      if (!st.people.length) { full = null; flash('얼굴을 찾지 못했습니다. 다른 사진으로 시도해 보세요.'); setStep(''); return; }
+    }
+    // landmarks and expression for each person, from a close crop around where that person is
+    const faces = [];
+    for (let p = 0; p < st.people.length; p++) {
+      const L = st.people[p], s = Math.max(L.w * full.w, L.h * full.h) * 2.4;
+      const got = detectRegion(full, L.cx * full.w - s / 2, L.cy * full.h - s / 2, s, s);
+      let best = null, bd = Infinity;
+      for (const g of got) { const d = Math.hypot(g.cx - L.cx, g.cy - L.cy); if (d < bd) { bd = d; best = g; } }
+      faces.push(best && bd < 0.6 * L.w ? best : null);
+      setStep('표정 분석 중 (사진 ' + (i + 1) + ')', base + span * (0.6 + 0.4 * (p + 1) / st.people.length));
+      await Core.yieldUI();
+    }
+    full = null;
+    st.photos.push({ name: f.name, u8, info, ana, canvas: toCanvas(ana.buf, ana.w, ana.h), faces });
+    if (st.photos.length === 1) st.p3 = !!(info.icc && /P3/i.test(info.icc));
   }
   setStep('');
   if (st.photos.length < 2) { flash('분석 가능한 사진이 2장 미만입니다.'); return; }
   const sizes = new Set(st.photos.map(p => (p.ana.w / p.ana.h).toFixed(2)));
   if (sizes.size > 1) flash('사진 비율이 서로 다릅니다. 같은 장면의 연속 촬영 사진인지 확인하세요.');
-  // default base: the photo whose faces score best overall
-  let best = 0, bestS = -1;
-  st.photos.forEach((p, i) => { const s = p.faces.reduce((a, f) => a + f.score, 0); if (s > bestS) { bestS = s; best = i; } });
+  // default base: best total score, missing faces count against it
+  let best = 0, bestS = -Infinity;
+  st.photos.forEach((p, i) => { const s = p.faces.reduce((a, f) => a + (f ? f.score : -50), 0); if (s > bestS) { bestS = s; best = i; } });
   setBase(best);
   ['bf-autoBtn','bf-resetBtn','bf-saveBtn'].forEach(id => $(id).disabled = false);
   $('bf-holdBtn').style.display = 'block';
 }
-function face(lm, bs) {
+// crop a region of the full-resolution image (bilinear, at most DET px) and run the landmarker on it
+const DET = 1024;
+function detectRegion(full, sx, sy, sw, sh) {
+  const x0 = Math.max(0, Math.floor(sx)), y0 = Math.max(0, Math.floor(sy));
+  const w = Math.min(full.w, Math.ceil(sx + sw)) - x0, h = Math.min(full.h, Math.ceil(sy + sh)) - y0;
+  if (w < 16 || h < 16) return [];
+  const k = Math.min(1, DET / Math.max(w, h)), cw = Math.max(1, Math.round(w * k)), ch = Math.max(1, Math.round(h * k));
+  const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
+  const c = cv.getContext('2d'), id = c.createImageData(cw, ch), d = id.data, B = full.buf, W = full.w;
+  for (let y = 0; y < ch; y++) {
+    const fy = y0 + (y + 0.5) / k - 0.5, yi = Math.max(0, Math.min(full.h - 2, Math.floor(fy))), ty = Math.min(1, Math.max(0, fy - yi));
+    for (let x = 0; x < cw; x++) {
+      const fx = x0 + (x + 0.5) / k - 0.5, xi = Math.max(0, Math.min(W - 2, Math.floor(fx))), tx = Math.min(1, Math.max(0, fx - xi));
+      const p00 = (yi * W + xi) * 3, p10 = p00 + 3, p01 = p00 + W * 3, p11 = p01 + 3, o = (y * cw + x) * 4;
+      for (let q = 0; q < 3; q++) d[o + q] = B[p00 + q] * (1 - tx) * (1 - ty) + B[p10 + q] * tx * (1 - ty) + B[p01 + q] * (1 - tx) * ty + B[p11 + q] * tx * ty;
+      d[o + 3] = 255;
+    }
+  }
+  c.putImageData(id, 0, 0);
+  const res = landmarker.detect(cv);
+  return (res.faceLandmarks || []).map((lm, i) => face(lm.map(p => ({ x: (x0 + p.x * w) / full.w, y: (y0 + p.y * h) / full.h })), res.faceBlendshapes && res.faceBlendshapes[i], res.facialTransformationMatrixes && res.facialTransformationMatrixes[i]));
+}
+// find every face, including small ones in group shots: whole image, then overlapping tiles of 2x2, 3x3 and 4x4
+async function discover(full, onP) {
+  const found = [], grids = [1, 2, 3, 4], total = grids.reduce((a, g) => a + g * g, 0); let n = 0;
+  for (const g of grids) {
+    const tw = full.w / g, th = full.h / g, ov = g === 1 ? 0 : 0.3;
+    for (let j = 0; j < g; j++) for (let i = 0; i < g; i++) {
+      const got = detectRegion(full, (i - ov) * tw, (j - ov) * th, tw * (1 + 2 * ov), th * (1 + 2 * ov)); found.push(...got);
+      n++; onP && onP(n / total); await Core.yieldUI();
+    }
+  }
+  const people = [];
+  for (const f of found) {
+    const w = f.box.x1 - f.box.x0, h = f.box.y1 - f.box.y0;
+    const dup = people.find(p => Math.hypot(p.cx - f.cx, p.cy - f.cy) < 0.5 * Math.max(p.w, w));
+    if (dup) { dup.n++; continue; }
+    people.push({ cx: f.cx, cy: f.cy, w, h, n: 1 });
+  }
+  return people.sort((a, b) => a.cx - b.cx);
+}
+function face(lm, bs, mx) {
   const pts = lm.map(p => [p.x, p.y]);
+  // head rotation (3x3) from the column-major 4x4 facial transformation matrix
+  let R = null;
+  if (mx && mx.data && mx.data.length >= 16) { const m = mx.data, c = (r, k) => m[k*4 + r];
+    R = [c(0,0),c(0,1),c(0,2), c(1,0),c(1,1),c(1,2), c(2,0),c(2,1),c(2,2)];
+    const n = (i) => Math.hypot(R[i], R[i+3], R[i+6]) || 1; const s0 = n(0), s1 = n(1), s2 = n(2);
+    for (let r = 0; r < 3; r++) { R[r*3] /= s0; R[r*3+1] /= s1; R[r*3+2] /= s2; } }
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const box = { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
   const cat = {}; if (bs) for (const c of bs.categories) cat[c.categoryName] = c.score;
   const blink = Math.max(cat.eyeBlinkLeft || 0, cat.eyeBlinkRight || 0);
   const smile = ((cat.mouthSmileLeft || 0) + (cat.mouthSmileRight || 0)) / 2;
-  return { pts, box, cx: (box.x0 + box.x1) / 2, cy: (box.y0 + box.y1) / 2, blink, smile, score: (1 - blink) * 70 + smile * 30 };
+  return { pts, box, R, cx: (box.x0 + box.x1) / 2, cy: (box.y0 + box.y1) / 2, blink, smile, score: (1 - blink) * 70 + smile * 30 };
 }
-// persons are the faces of the base photo; each other photo's face is matched by position
+// angle (degrees) of the rotation between two head poses
+function poseDiff(a, b) {
+  if (!a || !b || !a.R || !b.R) return 0;
+  let tr = 0; for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) tr += a.R[k*3+i] * b.R[k*3+i];
+  return Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2))) * 180 / Math.PI;
+}
+function hull(P) {
+  const p = [...P].sort((a, b) => a[0] - b[0] || a[1] - b[1]), cr = (o, a, b) => (a[0]-o[0])*(b[1]-o[1]) - (a[1]-o[1])*(b[0]-o[0]);
+  const lo = [], up = [];
+  for (const q of p) { while (lo.length >= 2 && cr(lo[lo.length-2], lo[lo.length-1], q) <= 0) lo.pop(); lo.push(q); }
+  for (const q of p.reverse()) { while (up.length >= 2 && cr(up[up.length-2], up[up.length-1], q) <= 0) up.pop(); up.push(q); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+// persons are found once; every photo already holds its own face (or null) for each person
 function setBase(i) {
   st.base = i; st.sel = -1; st.out = null; $('bf-report').innerHTML = '';
-  const base = st.photos[i];
-  const bfaces = [...base.faces].sort((a, b) => a.cx - b.cx);
-  st.persons = bfaces.map(bf => ({ cands: st.photos.map(() => null), choice: i, baseFace: bf }));
-  st.photos.forEach((p, pi) => {
-    const used = new Set();
-    st.persons.forEach((per, k) => {
-      if (pi === i) { per.cands[pi] = per.baseFace; return; }
-      const bf = per.baseFace, tol = 0.6 * (bf.box.x1 - bf.box.x0);
-      let bestF = null, bd = Infinity;
-      p.faces.forEach((f, fi) => { if (used.has(fi)) return; const d = Math.hypot(f.cx - bf.cx, f.cy - bf.cy); if (d < bd) { bd = d; bestF = fi; } });
-      if (bestF != null && bd < tol) { used.add(bestF); per.cands[pi] = p.faces[bestF]; }
-    });
-  });
+  st.persons = st.people.map((_, k) => ({ cands: st.photos.map(p => p.faces[k]), choice: i, baseFace: st.photos[i].faces[k] })).filter(p => p.baseFace);
   $('bf-baseInfo').textContent = '얼굴 ' + st.persons.length + '명';
   renderBaseStrip(); recompose(); renderCands();
 }
@@ -1933,8 +2005,9 @@ function boxBlur(a, w, h, r) {
 function compositeFace(dst, dw, dh, src, sw, sh, dPts, sPts) {
   const A = fitAffine(STABLE.map(i => dPts[i]), STABLE.map(i => sPts[i])); // dst -> src
   const oval = OVAL.map(i => dPts[i]);
-  const cx = oval.reduce((a, p) => a + p[0], 0) / oval.length, cy = oval.reduce((a, p) => a + p[1], 0) / oval.length;
-  const poly = oval.map(([x, y]) => [cx + (x - cx) * 0.93, cy + (y - cy) * 0.95]);
+  const inner = hull(INNER.map(i => dPts[i]));
+  const cx = inner.reduce((a, p) => a + p[0], 0) / inner.length, cy = inner.reduce((a, p) => a + p[1], 0) / inner.length;
+  const poly = inner.map(([x, y]) => [cx + (x - cx) * 1.12, cy + (y - cy) * 1.1]);
   const fw = Math.max(...oval.map(p => p[0])) - Math.min(...oval.map(p => p[0]));
   const mg = Math.ceil(fw * 0.1);
   const x0 = Math.max(0, Math.floor(Math.min(...poly.map(p => p[0])) - mg)), y0 = Math.max(0, Math.floor(Math.min(...poly.map(p => p[1])) - mg));
@@ -1980,7 +2053,7 @@ function compositeFace(dst, dw, dh, src, sw, sh, dPts, sPts) {
     }
   }
   // feathered alpha inside the mask
-  const r = Math.max(2, Math.round(fw * 0.025));
+  const r = Math.max(2, Math.round(fw * 0.035));
   const B = boxBlur(boxBlur(M, bw, bh, r), bw, bh, r);
   for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
     const i = y*bw + x; if (!M[i]) continue;
@@ -1999,7 +2072,8 @@ function compositeFace(dst, dw, dh, src, sw, sh, dPts, sPts) {
 }
 const px = (f, w, h) => f.pts.map(([x, y]) => [x * w, y * h]);
 function recompose() {
-  const b = st.photos[st.base], buf = b.ana.buf.slice();
+  const b = st.photos[st.base]; if (!b) return;
+  const buf = b.ana.buf.slice();
   for (const per of st.persons) {
     if (per.choice === st.base) continue;
     const sp = st.photos[per.choice], sf = per.cands[per.choice]; if (!sf) continue;
@@ -2061,7 +2135,7 @@ function renderBaseStrip() {
   st.photos.forEach((p, i) => {
     const b = document.createElement('button'); b.className = 'thumb'; b.setAttribute('aria-pressed', String(i === st.base)); b.setAttribute('aria-label', '사진 ' + (i+1) + '을 기준으로');
     b.appendChild(thumb(p.canvas, 0, 0, p.ana.w, p.ana.h, 96));
-    b.insertAdjacentHTML('beforeend', `<span class="lbl">${i+1}</span>`);
+    b.insertAdjacentHTML('beforeend', `<span class="lbl">${i+1}</span><span class="best">${p.faces.filter(Boolean).length}명</span>`);
     b.onclick = () => { if (i !== st.base) setBase(i); };
     el.appendChild(b);
   });
@@ -2071,14 +2145,15 @@ function renderCands() {
   const per = st.persons[st.sel];
   if (!per) { $('bf-faceInfo').textContent = ''; $('bf-candNote').textContent = st.persons.length ? '사진에서 얼굴을 누르세요.' : '얼굴을 찾지 못했습니다.'; return; }
   $('bf-faceInfo').textContent = (st.sel + 1) + '번째 인물';
-  const bestK = per.cands.reduce((bi, f, i) => f && (bi < 0 || f.score > per.cands[bi].score) ? i : bi, -1);
+  const okPose = (f) => poseDiff(f, per.baseFace) <= POSE_LIMIT;
+  const bestK = per.cands.reduce((bi, f, i) => f && okPose(f) && (bi < 0 || f.score > per.cands[bi].score) ? i : bi, -1);
   per.cands.forEach((f, i) => {
     if (!f) return;
     const p = st.photos[i], w = (f.box.x1 - f.box.x0) * p.ana.w, h = (f.box.y1 - f.box.y0) * p.ana.h, m = 0.15;
     const b = document.createElement('button'); b.className = 'thumb'; b.setAttribute('aria-pressed', String(i === per.choice));
     b.appendChild(thumb(p.canvas, f.box.x0*p.ana.w - w*m, f.box.y0*p.ana.h - h*m, w*(1+2*m), h*(1+2*m), 84));
-    b.insertAdjacentHTML('beforeend', `<span class="lbl">사진 ${i+1}</span>` + (f.blink > 0.5 ? '<span class="bad">눈 감음</span>' : i === bestK ? '<span class="best">추천</span>' : ''));
-    b.onclick = () => { per.choice = i; recompose(); renderCands(); };
+    b.insertAdjacentHTML('beforeend', `<span class="lbl">사진 ${i+1}</span>` + (f.blink > 0.5 ? '<span class="bad">눈 감음</span>' : !okPose(f) ? '<span class="bad">각도 다름</span>' : i === bestK ? '<span class="best">추천</span>' : ''));
+    b.onclick = () => { per.choice = i; recompose(); renderCands(); if (!okPose(f)) flash('고개 각도가 기준 사진과 ' + Math.round(poseDiff(f, per.baseFace)) + '도 달라 어색할 수 있습니다.'); };
     el.appendChild(b);
   });
   $('bf-candNote').textContent = '고른 얼굴이 기준 사진에 바로 합쳐집니다.';
@@ -2086,7 +2161,7 @@ function renderCands() {
 $('bf-autoBtn').onclick = () => {
   for (const per of st.persons) {
     let bi = st.base, bs = per.cands[st.base].score;
-    per.cands.forEach((f, i) => { if (f && f.score > bs + 3) { bs = f.score; bi = i; } });
+    per.cands.forEach((f, i) => { if (f && poseDiff(f, per.baseFace) <= POSE_LIMIT && f.score > bs + 3) { bs = f.score; bi = i; } });
     per.choice = bi;
   }
   recompose(); renderCands();
